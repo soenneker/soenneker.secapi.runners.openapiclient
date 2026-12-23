@@ -1,3 +1,5 @@
+using Soenneker.Utils.Directory.Abstract;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.IO;
 using System.Linq;
@@ -17,7 +19,8 @@ using Soenneker.Utils.Environment;
 namespace Soenneker.SecApi.Runners.OpenApiClient.Utils;
 
 internal sealed class FileOperationsUtil(ILogger<FileOperationsUtil> logger, IConfiguration configuration, ReferenceSource source,
-    IGitUtil git, IDotnetUtil dotnet, IKiotaUtil kiota, IOpenApiFixer fixer) : IFileOperationsUtil
+    IGitUtil git, IDotnetUtil dotnet, IKiotaUtil kiota, IOpenApiFixer fixer,
+    IFileUtil fileUtil, IDirectoryUtil directoryUtil) : IFileOperationsUtil
 {
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true, NewLine = "\n" };
 
@@ -31,40 +34,40 @@ internal sealed class FileOperationsUtil(ILogger<FileOperationsUtil> logger, ICo
             : Path.GetFullPath(local!);
         string project = Path.Combine(root, "src", Constants.Library);
         string projectFile = Path.Combine(project, Constants.Library + ".csproj");
-        if (!File.Exists(projectFile))
+        if (!await fileUtil.Exists(projectFile, cancellationToken))
             throw new InvalidDataException("Missing SEC API client project.");
 
         string spec = Path.Combine(root, "openapi.json");
-        JsonObject? previous = File.Exists(spec) ? JsonNode.Parse(await File.ReadAllTextAsync(spec, cancellationToken))!.AsObject() : null;
+        JsonObject? previous = await fileUtil.Exists(spec, cancellationToken) ? JsonNode.Parse(await fileUtil.Read(spec, cancellationToken: cancellationToken))!.AsObject() : null;
         if (publish && previous is null)
             throw new InvalidDataException("Refusing to publish without a baseline OpenAPI document.");
 
         JsonObject candidate = SecApiSpecification.Create(references, previous);
         ContractGuard.Validate(candidate, previous);
         logger.LogInformation("Validated {Count} SEC API paths", candidate["paths"]!.AsObject().Count);
-        if (JsonNode.DeepEquals(candidate, previous) && File.Exists(Path.Combine(project, "SecApiOpenApiClient.cs")) &&
-            File.Exists(Path.Combine(root, "openapi.fixed.json")))
+        if (JsonNode.DeepEquals(candidate, previous) && await fileUtil.Exists(Path.Combine(project, "SecApiOpenApiClient.cs"), cancellationToken) &&
+            await fileUtil.Exists(Path.Combine(root, "openapi.fixed.json"), cancellationToken))
         {
             logger.LogInformation("SEC API reference is unchanged. Skipping generation.");
             return;
         }
 
         // Build from an empty source tree. Stale files cannot mask a failed generator.
-        string stage = Directory.CreateTempSubdirectory("secapi-").FullName;
+        string stage = await directoryUtil.CreateTempDirectory(cancellationToken);
         try
         {
             string generated = Path.Combine(stage, "src", Constants.Library);
-            Directory.CreateDirectory(generated);
+            await directoryUtil.Create(generated, cancellationToken: cancellationToken);
             string stagedProject = Path.Combine(generated, Constants.Library + ".csproj");
             File.Copy(projectFile, stagedProject);
             string input = Path.Combine(stage, "openapi.json");
             string fixedSpec = Path.Combine(stage, "openapi.fixed.json");
-            await File.WriteAllTextAsync(input, candidate.ToJsonString(Options) + "\n", cancellationToken);
+            await fileUtil.Write(input, candidate.ToJsonString(Options) + "\n", cancellationToken: cancellationToken);
             await fixer.Fix(input, fixedSpec, cancellationToken);
             await kiota.Generate(fixedSpec, "SecApiOpenApiClient", Constants.Library, stage, cancellationToken);
             await fixer.RepairGeneratedClient(generated, cancellationToken);
             GeneratedRoutes.VerifyAndRepair(generated, candidate["paths"]!.AsObject());
-            if (!File.Exists(Path.Combine(generated, "SecApiOpenApiClient.cs")))
+            if (!await fileUtil.Exists(Path.Combine(generated, "SecApiOpenApiClient.cs"), cancellationToken))
                 throw new InvalidDataException("Kiota did not produce the expected SEC API client and models.");
 
             await dotnet.Restore(stagedProject, cancellationToken: cancellationToken);
@@ -72,36 +75,36 @@ internal sealed class FileOperationsUtil(ILogger<FileOperationsUtil> logger, ICo
                 throw new InvalidOperationException("Generated SEC API client did not build.");
 
             cancellationToken.ThrowIfCancellationRequested();
-            CopyGenerated(generated, project);
-            File.Copy(fixedSpec, Path.Combine(root, "openapi.fixed.json"), true);
-            File.Copy(input, spec, true);
+            await CopyGenerated(generated, project, cancellationToken);
+            await fileUtil.Copy(fixedSpec, Path.Combine(root, "openapi.fixed.json"), cancellationToken: cancellationToken);
+            await fileUtil.Copy(input, spec, cancellationToken: cancellationToken);
             if (publish)
                 await git.CommitAndPush(root, "Update SEC API client from API reference", EnvironmentUtil.GetVariableStrict("GH__TOKEN"),
                     EnvironmentUtil.GetVariableStrict("GIT__NAME"), EnvironmentUtil.GetVariableStrict("GIT__EMAIL"), cancellationToken);
         }
         finally
         {
-            Directory.Delete(stage, true);
+            await directoryUtil.Delete(stage);
         }
     }
 
-    private static void CopyGenerated(string generated, string project)
+    private async Task CopyGenerated(string generated, string project, CancellationToken cancellationToken)
     {
-        foreach (string file in Directory.EnumerateFiles(project, "*.cs", SearchOption.AllDirectories))
+        foreach (string file in await directoryUtil.GetFilesByExtension(project, ".cs", recursive: true, cancellationToken: cancellationToken))
         {
             string relative = Path.GetRelativePath(project, file);
-            if (!IsBuildOutput(relative) && !File.Exists(Path.Combine(generated, relative)) &&
+            if (!IsBuildOutput(relative) && !await fileUtil.Exists(Path.Combine(generated, relative), cancellationToken) &&
                 File.ReadLines(file).Take(3).Any(line => line.Contains("<auto-generated", StringComparison.OrdinalIgnoreCase)))
-                File.Delete(file);
+                await fileUtil.Delete(file, cancellationToken: cancellationToken);
         }
-        foreach (string file in Directory.EnumerateFiles(generated, "*", SearchOption.AllDirectories))
+        foreach (string file in await directoryUtil.GetFilesByExtension(generated, "", true, cancellationToken))
         {
             string relative = Path.GetRelativePath(generated, file);
             if (IsBuildOutput(relative) || !(file.EndsWith(".cs", StringComparison.Ordinal) || Path.GetFileName(file) == "kiota-lock.json"))
                 continue;
             string destination = Path.Combine(project, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            File.Copy(file, destination, true);
+            await directoryUtil.Create(Path.GetDirectoryName(destination)!, cancellationToken: cancellationToken);
+            await fileUtil.Copy(file, destination, cancellationToken: cancellationToken);
         }
     }
 

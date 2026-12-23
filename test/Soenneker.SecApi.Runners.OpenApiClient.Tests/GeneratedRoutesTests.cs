@@ -1,3 +1,6 @@
+using Soenneker.Utils.Path;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.Directory.Abstract;
 using System.IO;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
@@ -7,6 +10,8 @@ namespace Soenneker.SecApi.Runners.OpenApiClient.Tests;
 
 public sealed class GeneratedRoutesTests
 {
+    private static readonly IDirectoryUtil _directories = new Soenneker.Utils.Directory.DirectoryUtil(new PathUtil(), NullLogger<Soenneker.Utils.Directory.DirectoryUtil>.Instance);
+
     [Test]
     public async Task RepairsOnlyTheMissingSuffixWhenExtensionsShareAPath()
     {
@@ -30,7 +35,7 @@ public sealed class GeneratedRoutesTests
         }
         finally
         {
-            Directory.Delete(directory, true);
+            await _directories.Delete(directory);
         }
     }
 }
